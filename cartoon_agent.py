@@ -31,6 +31,7 @@ LANGUAGE = os.environ.get("LANGUAGE", "Urdu (written in Urdu script)")
 NICHE = os.environ.get("NICHE", "funny everyday comedy between two friends in a small desi town")
 DRY_RUN = os.environ.get("DRY_RUN", "true").lower() == "true"
 POLLINATIONS_KEY = os.environ.get("POLLINATIONS_API_KEY", "")  # optional free key
+IMAGE_PAUSE = int(os.environ.get("IMAGE_PAUSE", "60"))  # seconds to wait after each picture (free limit is 1 per 45 s)
 USE_GEMINI_IMAGES = os.environ.get("USE_GEMINI_IMAGES", "false").lower() == "true"  # needs paid quota
 IMAGE_MODELS = [m.strip() for m in os.environ.get("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image").split(",")]
 SCENES = int(os.environ.get("SCENES", "5"))  # 5 scenes is about 30 seconds
@@ -118,12 +119,9 @@ def ext_for(mime):
     return ".jpg"
 
 
-def pollinations_image(full, stem, seed):
-    global POLLINATIONS_DEAD
-    url = f"https://image.pollinations.ai/prompt/{quote(full)}"
-    params = {"width": 1080, "height": 1920, "seed": seed, "nologo": "true"}
-    headers = {"Authorization": f"Bearer {POLLINATIONS_KEY}"} if POLLINATIONS_KEY else {}
-    for attempt in range(1, 7):
+def fetch_image(url, params, headers, stem, attempts, pause, label):
+    """Download one picture. Returns the saved path, or None if every attempt failed."""
+    for attempt in range(1, attempts + 1):
         wait = 20
         try:
             r = requests.get(url, params=params, headers=headers, timeout=180)
@@ -131,17 +129,42 @@ def pollinations_image(full, stem, seed):
             if r.status_code == 200 and ctype.startswith("image"):
                 path = pathlib.Path(str(stem) + ext_for(ctype))
                 path.write_bytes(r.content)
-                # without a key the free limit is 1 image per 45 seconds per IP
-                time.sleep(6 if POLLINATIONS_KEY else 50)
+                time.sleep(pause)
                 return path
-            print(f"Pollinations attempt {attempt} failed: {r.status_code} {r.text[:400]}")
+            print(f"{label} attempt {attempt} failed: {r.status_code} {r.text[:300]}")
+            if r.status_code in (401, 403):
+                return None  # the key is wrong: retrying will not help
             m = re.search(r"[Rr]etry after (\d+)s", r.text)
-            wait = int(m.group(1)) + 3 if m else 20 * min(attempt, 3)
+            wait = int(m.group(1)) + 5 if m else 20 * min(attempt, 3)
         except requests.RequestException as e:
-            print(f"Pollinations attempt {attempt} error: {str(e)[:150]}")
+            print(f"{label} attempt {attempt} error: {str(e)[:150]}")
         time.sleep(wait)
-    POLLINATIONS_DEAD = True  # skip it for the remaining scenes
     return None
+
+
+def pollinations_image(full, stem, seed):
+    global POLLINATIONS_DEAD
+    prompt = quote(full)
+    # 1) With a key: the new gen.pollinations.ai service (the old "Classic" address ignores keys)
+    if POLLINATIONS_KEY:
+        path = fetch_image(
+            f"https://gen.pollinations.ai/image/{prompt}",
+            {"width": 1080, "height": 1920, "seed": seed, "model": "flux"},
+            {"Authorization": f"Bearer {POLLINATIONS_KEY}"},
+            stem, attempts=3, pause=6, label="Pollinations (key)",
+        )
+        if path:
+            return path
+        print("The key route failed, trying the free route (slow, 1 picture per 45 s).")
+    # 2) Free route: slow, limited to 1 picture per 45 s per IP address
+    path = fetch_image(
+        f"https://image.pollinations.ai/prompt/{prompt}",
+        {"width": 1080, "height": 1920, "seed": seed, "nologo": "true"},
+        {}, stem, attempts=6, pause=IMAGE_PAUSE, label="Pollinations (free)",
+    )
+    if path is None:
+        POLLINATIONS_DEAD = True  # skip it for the remaining scenes
+    return path
 
 
 def gemini_image(full, stem):
@@ -249,6 +272,7 @@ def main():
     story = make_story(history)
     title = story["title"]
     print("Story:", title)
+    print("Pollinations key is set:", "yes" if POLLINATIONS_KEY else "no")
 
     seed = random.randint(1, 10**6)
     scene_files = []
