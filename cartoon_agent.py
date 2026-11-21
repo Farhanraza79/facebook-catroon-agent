@@ -66,27 +66,35 @@ def make_story(history):
     r = None
     done = False
     for model in MODELS:
-        for attempt in range(3):
-            r = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                headers={"x-goog-api-key": GEMINI_KEY},
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"responseMimeType": "application/json"},
-                },
-                timeout=90,
-            )
+        for attempt in range(1, 4):
+            try:
+                r = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    headers={"x-goog-api-key": GEMINI_KEY},
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {"responseMimeType": "application/json"},
+                    },
+                    timeout=60,
+                )
+            except requests.RequestException as e:
+                # timeout or network problem: wait, then retry
+                print(f"Model {model} attempt {attempt}: network error: {str(e)[:200]}")
+                r = None
+                time.sleep(15 * attempt)
+                continue
             if r.status_code == 200:
                 print("Using model:", model)
                 done = True
                 break
-            print(f"Model {model} failed: {r.status_code} {r.text[:300]}")
+            print(f"Model {model} attempt {attempt} failed: {r.status_code} {r.text[:300]}")
             if r.status_code not in (429, 500, 503):
                 break  # model not available for you: try the next one
-            time.sleep(20)  # temporary overload: wait and retry
+            time.sleep(15 * attempt)  # temporary overload: wait longer each time
         if done:
             break
-    r.raise_for_status()
+    if not done:
+        raise RuntimeError("All Gemini models failed or are overloaded right now. Run again later.")
     text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
     text = re.sub(r"```json|```", "", text).strip()
     story = json.loads(text)
