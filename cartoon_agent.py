@@ -252,10 +252,20 @@ def main():
 
     seed = random.randint(1, 10**6)
     scene_files = []
+    last_img = None
+    reused = 0
     for i, scene in enumerate(story["scenes"][:SCENES], start=1):
         voice = OUT / f"scene{i}.mp3"
         vid = OUT / f"scene{i}.mp4"
-        img = make_image(scene["image_prompt"], OUT / f"scene{i}", seed)
+        try:
+            img = make_image(scene["image_prompt"], OUT / f"scene{i}", seed)
+            last_img = img
+        except RuntimeError as e:
+            if last_img is None:
+                raise  # no picture at all: nothing to build a video from
+            print(f"Picture for scene {i} failed, reusing the previous picture. ({e})")
+            img = last_img
+            reused += 1
         asyncio.run(make_voice(scene["narration"], voice))
         make_scene_video(img, voice, vid)
         scene_files.append(vid)
@@ -273,6 +283,8 @@ def main():
     description = title + "\n\nAI-generated cartoon.\n#cartoon #funny #comedy #AI"
     if DRY_RUN:
         print("DRY_RUN is on: video saved to", final, "(not posted)")
+    elif reused > 1:
+        print(f"{reused} pictures were reused, so this video is NOT posted (quality too low).")
     else:
         print("Uploaded:", upload(final, title, description))
 
