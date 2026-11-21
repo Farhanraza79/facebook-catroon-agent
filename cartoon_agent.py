@@ -25,7 +25,7 @@ PAGE_ID = os.environ.get("FB_PAGE_ID", "")
 PAGE_TOKEN = os.environ.get("FB_PAGE_TOKEN", "")
 # Models are tried in order; if one is unavailable (404) the next one is used.
 MODELS = [m.strip() for m in os.environ.get(
-    "GEMINI_MODEL", "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-3.5-flash-lite").split(",")]
+    "GEMINI_MODEL", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.7-flash,gemini-3.5-flash").split(",")]
 VOICE = os.environ.get("VOICE", "ur-PK-AsadNeural")
 LANGUAGE = os.environ.get("LANGUAGE", "Urdu (written in Urdu script)")
 NICHE = os.environ.get("NICHE", "funny everyday comedy between two friends in a small desi town")
@@ -64,20 +64,28 @@ def make_story(history):
         'Reply ONLY with JSON: {"title": "...", "scenes": [{"narration": "...", "image_prompt": "..."}]}'
     )
     r = None
+    done = False
     for model in MODELS:
-        r = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            headers={"x-goog-api-key": GEMINI_KEY},
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseMimeType": "application/json"},
-            },
-            timeout=90,
-        )
-        if r.status_code == 200:
-            print("Using model:", model)
+        for attempt in range(3):
+            r = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"x-goog-api-key": GEMINI_KEY},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"responseMimeType": "application/json"},
+                },
+                timeout=90,
+            )
+            if r.status_code == 200:
+                print("Using model:", model)
+                done = True
+                break
+            print(f"Model {model} failed: {r.status_code} {r.text[:300]}")
+            if r.status_code not in (429, 500, 503):
+                break  # model not available for you: try the next one
+            time.sleep(20)  # temporary overload: wait and retry
+        if done:
             break
-        print(f"Model {model} failed: {r.status_code} {r.text[:300]}")
     r.raise_for_status()
     text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
     text = re.sub(r"```json|```", "", text).strip()
