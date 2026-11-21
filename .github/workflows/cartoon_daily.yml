@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write           # so history.json can be saved back
 
+concurrency:                # run one at a time, so two runs never fight over history.json
+  group: cartoon-agent
+  cancel-in-progress: false
+
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -41,10 +45,11 @@ jobs:
           path: output/final.mp4
 
       - name: Save story history
+        continue-on-error: true   # saving history is not critical, so never fail the run for it
         run: |
           git config user.name "agent"
           git config user.email "agent@users.noreply.github.com"
           git add history.json
           git commit -m "update history" || echo "nothing to commit"
-          git pull --rebase || true
-          git push
+          git pull --rebase -X theirs origin main || git rebase --abort
+          git push || echo "Could not save history (not critical)"
