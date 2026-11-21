@@ -25,12 +25,13 @@ PAGE_ID = os.environ.get("FB_PAGE_ID", "")
 PAGE_TOKEN = os.environ.get("FB_PAGE_TOKEN", "")
 # Models are tried in order; if one is unavailable (404) the next one is used.
 MODELS = [m.strip() for m in os.environ.get(
-    "GEMINI_MODEL", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.7-flash,gemini-3.5-flash").split(",")]
+    "GEMINI_MODEL", "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash").split(",")]
 VOICE = os.environ.get("VOICE", "ur-PK-AsadNeural")
 LANGUAGE = os.environ.get("LANGUAGE", "Urdu (written in Urdu script)")
 NICHE = os.environ.get("NICHE", "funny everyday comedy between two friends in a small desi town")
 DRY_RUN = os.environ.get("DRY_RUN", "true").lower() == "true"
 POLLINATIONS_KEY = os.environ.get("POLLINATIONS_API_KEY", "")  # optional free key
+USE_GEMINI_IMAGES = os.environ.get("USE_GEMINI_IMAGES", "false").lower() == "true"  # needs paid quota
 IMAGE_MODELS = [m.strip() for m in os.environ.get("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image").split(",")]
 SCENES = int(os.environ.get("SCENES", "5"))  # 5 scenes is about 30 seconds
 GRAPH = "https://graph.facebook.com/v21.0"
@@ -122,19 +123,23 @@ def pollinations_image(full, stem, seed):
     url = f"https://image.pollinations.ai/prompt/{quote(full)}"
     params = {"width": 1080, "height": 1920, "seed": seed, "nologo": "true"}
     headers = {"Authorization": f"Bearer {POLLINATIONS_KEY}"} if POLLINATIONS_KEY else {}
-    for attempt in range(1, 4):
+    for attempt in range(1, 7):
+        wait = 20
         try:
             r = requests.get(url, params=params, headers=headers, timeout=180)
             ctype = r.headers.get("content-type", "")
             if r.status_code == 200 and ctype.startswith("image"):
                 path = pathlib.Path(str(stem) + ext_for(ctype))
                 path.write_bytes(r.content)
-                time.sleep(6 if POLLINATIONS_KEY else 16)  # free tier allows about 1 image per 15 s
+                # without a key the free limit is 1 image per 45 seconds per IP
+                time.sleep(6 if POLLINATIONS_KEY else 50)
                 return path
-            print(f"Pollinations attempt {attempt} failed: {r.status_code} {r.text[:150]}")
+            print(f"Pollinations attempt {attempt} failed: {r.status_code} {r.text[:400]}")
+            m = re.search(r"[Rr]etry after (\d+)s", r.text)
+            wait = int(m.group(1)) + 3 if m else 20 * min(attempt, 3)
         except requests.RequestException as e:
             print(f"Pollinations attempt {attempt} error: {str(e)[:150]}")
-        time.sleep(20 * attempt)
+        time.sleep(wait)
     POLLINATIONS_DEAD = True  # skip it for the remaining scenes
     return None
 
@@ -174,10 +179,10 @@ def make_image(scene_prompt, stem, seed):
     path = None
     if not POLLINATIONS_DEAD:
         path = pollinations_image(full, stem, seed)
-    if path is None:
+    if path is None and USE_GEMINI_IMAGES:
         path = gemini_image(full, stem)
     if path is None:
-        raise RuntimeError("Could not make an image: both Pollinations and Gemini failed. See the log above.")
+        raise RuntimeError("Could not make an image. Add a free POLLINATIONS_API_KEY secret, or run again later. See the log above.")
     return path
 
 
