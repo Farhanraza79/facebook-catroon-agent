@@ -23,7 +23,9 @@ import edge_tts
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 PAGE_ID = os.environ.get("FB_PAGE_ID", "")
 PAGE_TOKEN = os.environ.get("FB_PAGE_TOKEN", "")
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
+# Models are tried in order; if one is unavailable (404) the next one is used.
+MODELS = [m.strip() for m in os.environ.get(
+    "GEMINI_MODEL", "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-3.5-flash-lite").split(",")]
 VOICE = os.environ.get("VOICE", "ur-PK-AsadNeural")
 LANGUAGE = os.environ.get("LANGUAGE", "Urdu (written in Urdu script)")
 NICHE = os.environ.get("NICHE", "funny everyday comedy between two friends in a small desi town")
@@ -61,15 +63,21 @@ def make_story(history):
         f"Do NOT repeat these earlier titles: {history[-30:]}. "
         'Reply ONLY with JSON: {"title": "...", "scenes": [{"narration": "...", "image_prompt": "..."}]}'
     )
-    r = requests.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
-        headers={"x-goog-api-key": GEMINI_KEY},
-        json={
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"responseMimeType": "application/json"},
-        },
-        timeout=90,
-    )
+    r = None
+    for model in MODELS:
+        r = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            headers={"x-goog-api-key": GEMINI_KEY},
+            json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json"},
+            },
+            timeout=90,
+        )
+        if r.status_code == 200:
+            print("Using model:", model)
+            break
+        print(f"Model {model} failed: {r.status_code} {r.text[:300]}")
     r.raise_for_status()
     text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
     text = re.sub(r"```json|```", "", text).strip()
