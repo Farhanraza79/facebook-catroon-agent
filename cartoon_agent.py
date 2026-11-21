@@ -15,7 +15,7 @@ Optional:
   GEMINI_MODEL  check the current free model name in Google AI Studio
 Optional file: music.mp3 in the repo = quiet background music.
 """
-import os, re, json, time, asyncio, subprocess, pathlib, random
+import os, re, json, time, base64, asyncio, subprocess, pathlib, random
 from urllib.parse import quote
 import requests
 import edge_tts
@@ -30,6 +30,8 @@ VOICE = os.environ.get("VOICE", "ur-PK-AsadNeural")
 LANGUAGE = os.environ.get("LANGUAGE", "Urdu (written in Urdu script)")
 NICHE = os.environ.get("NICHE", "funny everyday comedy between two friends in a small desi town")
 DRY_RUN = os.environ.get("DRY_RUN", "true").lower() == "true"
+POLLINATIONS_KEY = os.environ.get("POLLINATIONS_API_KEY", "")  # optional free key
+IMAGE_MODELS = [m.strip() for m in os.environ.get("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image").split(",")]
 SCENES = int(os.environ.get("SCENES", "5"))  # 5 scenes is about 30 seconds
 GRAPH = "https://graph.facebook.com/v21.0"
 
@@ -103,23 +105,80 @@ def make_story(history):
     return story
 
 
-def make_image(scene_prompt, path, seed):
-    cast = "; ".join(f"{n} is {d}" for n, d in CHARACTERS.items())
-    full = f"{STYLE}. Characters: {cast}. Scene: {scene_prompt}"
+POLLINATIONS_DEAD = False  # set to True if the free image service keeps failing
+
+
+def ext_for(mime):
+    mime = (mime or "").lower()
+    if "png" in mime:
+        return ".png"
+    if "webp" in mime:
+        return ".webp"
+    return ".jpg"
+
+
+def pollinations_image(full, stem, seed):
+    global POLLINATIONS_DEAD
     url = f"https://image.pollinations.ai/prompt/{quote(full)}"
     params = {"width": 1080, "height": 1920, "seed": seed, "nologo": "true"}
-    last_error = None
-    for attempt in range(4):
+    headers = {"Authorization": f"Bearer {POLLINATIONS_KEY}"} if POLLINATIONS_KEY else {}
+    for attempt in range(1, 4):
         try:
-            r = requests.get(url, params=params, timeout=180)
-            if r.status_code == 200 and r.headers.get("content-type", "").startswith("image"):
+            r = requests.get(url, params=params, headers=headers, timeout=180)
+            ctype = r.headers.get("content-type", "")
+            if r.status_code == 200 and ctype.startswith("image"):
+                path = pathlib.Path(str(stem) + ext_for(ctype))
                 path.write_bytes(r.content)
-                return
-            last_error = f"status {r.status_code}"
+                time.sleep(6 if POLLINATIONS_KEY else 16)  # free tier allows about 1 image per 15 s
+                return path
+            print(f"Pollinations attempt {attempt} failed: {r.status_code} {r.text[:150]}")
         except requests.RequestException as e:
-            last_error = str(e)
-        time.sleep(10 * (attempt + 1))
-    raise RuntimeError(f"Image failed: {last_error}")
+            print(f"Pollinations attempt {attempt} error: {str(e)[:150]}")
+        time.sleep(20 * attempt)
+    POLLINATIONS_DEAD = True  # skip it for the remaining scenes
+    return None
+
+
+def gemini_image(full, stem):
+    for model in IMAGE_MODELS:
+        try:
+            r = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"x-goog-api-key": GEMINI_KEY},
+                json={
+                    "contents": [{"parts": [{"text": full + " Vertical 9:16 image."}]}],
+                    "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+                },
+                timeout=120,
+            )
+            if r.status_code == 200:
+                for part in r.json()["candidates"][0]["content"]["parts"]:
+                    data = part.get("inlineData") or part.get("inline_data")
+                    if data:
+                        mime = data.get("mimeType") or data.get("mime_type")
+                        path = pathlib.Path(str(stem) + ext_for(mime))
+                        path.write_bytes(base64.b64decode(data["data"]))
+                        return path
+                print(f"Gemini image {model}: no image in the answer")
+            else:
+                print(f"Gemini image {model} failed: {r.status_code} {r.text[:200]}")
+        except (requests.RequestException, KeyError, IndexError, ValueError) as e:
+            print(f"Gemini image {model} error: {str(e)[:150]}")
+    return None
+
+
+def make_image(scene_prompt, stem, seed):
+    """Returns the path of the saved image. Tries Pollinations first, then Gemini images."""
+    cast = "; ".join(f"{n} is {d}" for n, d in CHARACTERS.items())
+    full = f"{STYLE}. Characters: {cast}. Scene: {scene_prompt}"
+    path = None
+    if not POLLINATIONS_DEAD:
+        path = pollinations_image(full, stem, seed)
+    if path is None:
+        path = gemini_image(full, stem)
+    if path is None:
+        raise RuntimeError("Could not make an image: both Pollinations and Gemini failed. See the log above.")
+    return path
 
 
 async def make_voice(text, path):
@@ -138,7 +197,7 @@ def make_scene_video(img, audio, out):
     dur = audio_seconds(audio) + 0.4
     frames = int(dur * 30) + 5
     vf = (
-        "scale=1620:2880,"
+        "scale=1620:2880:force_original_aspect_ratio=increase,crop=1620:2880,"
         "zoompan=z='min(zoom+0.0006,1.12)':d=%d:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30,"
         "format=yuv420p" % frames
     )
@@ -189,10 +248,9 @@ def main():
     seed = random.randint(1, 10**6)
     scene_files = []
     for i, scene in enumerate(story["scenes"][:SCENES], start=1):
-        img = OUT / f"scene{i}.jpg"
         voice = OUT / f"scene{i}.mp3"
         vid = OUT / f"scene{i}.mp4"
-        make_image(scene["image_prompt"], img, seed)
+        img = make_image(scene["image_prompt"], OUT / f"scene{i}", seed)
         asyncio.run(make_voice(scene["narration"], voice))
         make_scene_video(img, voice, vid)
         scene_files.append(vid)
