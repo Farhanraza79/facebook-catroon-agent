@@ -26,7 +26,19 @@ PAGE_TOKEN = os.environ.get("FB_PAGE_TOKEN", "")
 # Models are tried in order; if one is unavailable (404) the next one is used.
 MODELS = [m.strip() for m in os.environ.get(
     "GEMINI_MODEL", "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash").split(",")]
-VOICE = os.environ.get("VOICE", "ur-PK-AsadNeural")
+VOICE = os.environ.get("VOICE", "ur-PK-AsadNeural")  # default voice if a speaker has none
+# One voice per speaker. Change them with the settings FARHAN_VOICE, QASIM_VOICE, NARRATOR_VOICE.
+VOICES = {
+    "Farhan": os.environ.get("FARHAN_VOICE", "ur-PK-AsadNeural"),
+    "Qasim": os.environ.get("QASIM_VOICE", "ur-IN-SalmanNeural"),
+    "Narrator": os.environ.get("NARRATOR_VOICE", "ur-PK-UzmaNeural"),
+}
+# (speed, pitch) per speaker, to make the voices even more different
+VOICE_STYLE = {
+    "Farhan": ("+8%", "+2Hz"),    # lively and a bit faster
+    "Qasim": ("-8%", "-6Hz"),     # calm, slower and lower
+    "Narrator": ("+0%", "+0Hz"),
+}
 LANGUAGE = os.environ.get("LANGUAGE", "Urdu (written in Urdu script)")
 NICHE = os.environ.get("NICHE", "funny everyday comedy between two friends in a small desi town")
 DRY_RUN = os.environ.get("DRY_RUN", "true").lower() == "true"
@@ -34,23 +46,33 @@ POLLINATIONS_KEY = os.environ.get("POLLINATIONS_API_KEY", "")  # optional free k
 IMAGE_PAUSE = int(os.environ.get("IMAGE_PAUSE", "60"))  # seconds to wait after each picture (free limit is 1 per 45 s)
 USE_GEMINI_IMAGES = os.environ.get("USE_GEMINI_IMAGES", "false").lower() == "true"  # needs paid quota
 IMAGE_MODELS = [m.strip() for m in os.environ.get("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image").split(",")]
-SCENES = int(os.environ.get("SCENES", "5"))  # 5 scenes is about 30 seconds
+SCENES = int(os.environ.get("SCENES", "6"))  # 6 short scenes is about 30 seconds
 GRAPH = "https://graph.facebook.com/v21.0"
 
 # ---- EDIT THESE: make your OWN original characters (do not copy existing cartoons) ----
 STYLE = ("colorful 2D cartoon, flat colors, thick black outlines, funny expressions, "
          "vertical composition, no text, no letters, family friendly, child safe, all characters fully clothed")
 CHARACTERS = {
-    "Chintu": "a short skinny cartoon boy with big round glasses, an orange cap and blue shorts",
-    "Bhola": "a tall round cartoon man with a thick curly mustache, a green kurta and a big smile",
+    "Qasim": ("a young cartoon man with a black baseball cap, short dark hair, a thin mustache, "
+             "a small light beard on the chin and a dark teal kurta with buttons"),
+    "Farhan": ("a young cartoon man with big thick swept-up dark hair, thick eyebrows, a thin mustache, "
+             "a neat narrow beard along the jaw, a friendly smile and a white kurta with buttons"),
 }
+# Personalities: used by the story writer so the jokes come from how the two behave
+PERSONALITIES = {
+    "Farhan": ("the funny one: he makes every scene funny with jokes, silly ideas and funny stories, "
+               "and he usually starts the fun and drives the story"),
+    "Qasim": ("a little quiet and shy (not extremely): he speaks only when Farhan or someone else talks to him, "
+              "and his short, calm, dry replies and reactions are often the punchline"),
+}
+
 # ---------------------------------------------------------------------------------------
 
 CONTENT_RULES = (
     "The story must be 100% clean and family-friendly, suitable for children and for every adult. "
     "NO adult, sexual or romantic jokes, NO double meanings, no bad words or insults, no violence, "
     "no alcohol, drugs or smoking, nothing about religion, politics, caste, ethnicity, body shaming "
-    "or real people. The humor must come only from silly situations, misunderstandings and surprise."
+    "or any other real people (the main characters are cartoon characters). The humor must come only from silly situations, misunderstandings and surprise."
 )
 
 OUT = pathlib.Path("output")
@@ -108,7 +130,7 @@ def story_is_clean(story):
         "(narration and picture descriptions). Is it 100% clean and family-friendly, with NO adult, "
         "sexual or romantic content, NO double meanings, no bad words or insults, no violence, "
         "no alcohol, drugs or smoking, no jokes about religion, politics, caste, ethnicity or body shape, "
-        "and no real people? Be strict: if you are not sure, answer false. "
+        "and no real people other than the two cartoon main characters? Be strict: if you are not sure, answer false. "
         'Reply ONLY with JSON: {"clean": true or false, "reason": "short reason"}. '
         "Story: " + json.dumps(story, ensure_ascii=False)
     )
@@ -118,16 +140,24 @@ def story_is_clean(story):
 
 def make_story(history):
     names = ", ".join(CHARACTERS)
+    personalities = "; ".join(f"{n} is {d}" for n, d in PERSONALITIES.items())
     prompt = (
         f"Write a short, funny, original cartoon story for a vertical video. Topic style: {NICHE}. "
-        f"Characters (use only these names): {names}. Do not use any existing cartoon characters, "
+        f"Characters (use only these names): {names}. Personalities: {personalities}. "
+        "The jokes should come from these personalities, for example Farhan's funny ideas and stories "
+        "and Qasim's quiet, dry reactions. The story is mostly a funny conversation: each scene has ONE speaker, "
+        'who is "Farhan", "Qasim" or "Narrator". Use the Narrator only for a short intro or ending. '
+        "Farhan speaks often. Qasim speaks only after Farhan or someone else talks to him, with short replies. "
+        'The "narration" field is exactly what that speaker says out loud, without the speaker name and without '
+        "quotation marks. In image_prompt, show the speaker in the picture. "
+        f"Do not use any existing cartoon characters, "
         f"real people or brand names. The story has exactly {SCENES} scenes with a funny ending. "
         f"{CONTENT_RULES} "
         f"Narration language: {LANGUAGE}. Each narration is 1-2 short sentences (about 12-15 words). "
         "Each image_prompt is in English and describes only what is visible in that scene "
         "(who is there, what they do, the place). "
         f"Do NOT repeat these earlier titles: {history[-30:]}. "
-        'Reply ONLY with JSON: {"title": "...", "scenes": [{"narration": "...", "image_prompt": "..."}]}'
+        'Reply ONLY with JSON: {"title": "...", "scenes": [{"speaker": "...", "narration": "...", "image_prompt": "..."}]}'
     )
     for attempt in range(1, 4):
         story = gemini_json(prompt)
@@ -243,8 +273,26 @@ def make_image(scene_prompt, stem, seed):
     return path
 
 
-async def make_voice(text, path):
-    await edge_tts.Communicate(text, VOICE).save(str(path))
+def normalize_speaker(name):
+    """Map any spelling like 'farhan' or 'NARRATOR' to Farhan / Qasim / Narrator."""
+    for key in VOICES:
+        if str(name or "").strip().lower() == key.lower():
+            return key
+    return "Narrator"
+
+
+async def make_voice(text, path, speaker=None):
+    speaker = normalize_speaker(speaker)
+    voice = VOICES.get(speaker, VOICE)
+    rate, pitch = VOICE_STYLE.get(speaker, ("+0%", "+0Hz"))
+    # try: voice with style, voice without style, then the default voice
+    for v, r, p in [(voice, rate, pitch), (voice, "+0%", "+0Hz"), (VOICE, "+0%", "+0Hz")]:
+        try:
+            await edge_tts.Communicate(text, v, rate=r, pitch=p).save(str(path))
+            return
+        except Exception as e:
+            print(f"Voice {v} ({r}, {p}) failed: {str(e)[:150]}")
+    raise RuntimeError("Could not make the voice.")
 
 
 def audio_seconds(path):
@@ -324,10 +372,10 @@ def main():
             print(f"Picture for scene {i} failed, reusing the previous picture. ({e})")
             img = last_img
             reused += 1
-        asyncio.run(make_voice(scene["narration"], voice))
+        asyncio.run(make_voice(scene["narration"], voice, scene.get("speaker")))
         make_scene_video(img, voice, vid)
         scene_files.append(vid)
-        print(f"Scene {i} done")
+        print(f"Scene {i} done (speaker: {normalize_speaker(scene.get('speaker'))})")
 
     joined = OUT / "joined.mp4"
     final = OUT / "final.mp4"
