@@ -88,7 +88,32 @@ HISTORY = pathlib.Path("history.json")
 
 
 def load_history():
-    return json.loads(HISTORY.read_text()) if HISTORY.exists() else []
+    if not HISTORY.exists():
+        return []
+    try:
+        data = json.loads(HISTORY.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def extract_json_object(raw_text):
+    cleaned = re.sub(r"```(?:json)?|```", "", raw_text, flags=re.IGNORECASE).strip()
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            parsed = json.loads(cleaned[start:end + 1])
+        else:
+            raise
+    if isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, dict):
+                return item
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def gemini_json(prompt):
@@ -126,8 +151,7 @@ def gemini_json(prompt):
     if not done:
         raise RuntimeError("All Gemini models failed or are overloaded right now. Run again later.")
     text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-    text = re.sub(r"```json|```", "", text).strip()
-    return json.loads(text)
+    return extract_json_object(text)
 
 
 def story_is_clean(story):
@@ -168,7 +192,7 @@ def make_story(history):
     )
     for attempt in range(1, 4):
         story = gemini_json(prompt)
-        if not story.get("scenes"):
+        if not isinstance(story, dict) or not isinstance(story.get("scenes"), list) or not story.get("scenes"):
             print("Story has no scenes, trying again")
             continue
         clean, reason = story_is_clean(story)
@@ -554,7 +578,7 @@ def send_telegram(video, caption):
 def main():
     history = load_history()
     story = make_story(history)
-    title = story["title"]
+    title = story.get("title") or "Funny Cartoon Short"
     print("Story:", title)
     print("Pollinations key is set:", "yes" if POLLINATIONS_KEY else "no")
 
@@ -606,7 +630,7 @@ def main():
         publish_all(final, title, description)
 
     history.append(title)
-    HISTORY.write_text(json.dumps(history, ensure_ascii=False, indent=2))
+    HISTORY.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
