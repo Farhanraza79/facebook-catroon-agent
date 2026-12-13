@@ -35,6 +35,12 @@ jobs:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
           POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          PLATFORMS: "facebook"   # where to post when DRY_RUN is false, e.g. "facebook,youtube"
           DRY_RUN: "true"      # change to "false" when you are happy with the videos
         run: python cartoon_agent.py
 
@@ -44,12 +50,12 @@ jobs:
           name: final-video
           path: output/final.mp4
 
-      - name: Save story history
+      - name: Save story history and the finished video
         continue-on-error: true   # saving history is not critical, so never fail the run for it
         run: |
           git config user.name "agent"
           git config user.email "agent@users.noreply.github.com"
-          git add history.json
+          git add history.json videos
           git commit -m "update history" || echo "nothing to commit"
           git pull --rebase -X theirs origin main || git rebase --abort
           git push || echo "Could not save history (not critical)"
