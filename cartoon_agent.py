@@ -43,9 +43,13 @@ LANGUAGE = os.environ.get("LANGUAGE", "Urdu (written in Urdu script)")
 NICHE = os.environ.get("NICHE", "funny everyday comedy between two friends in a small desi town")
 DRY_RUN = os.environ.get("DRY_RUN", "true").lower() == "true"
 POLLINATIONS_KEY = os.environ.get("POLLINATIONS_API_KEY", "")  # optional free key
-IMAGE_PAUSE = int(os.environ.get("IMAGE_PAUSE", "60"))  # seconds to wait after each picture (free limit is 1 per 45 s)
+GEMINI_BUDGET = int(os.environ.get("GEMINI_BUDGET_SEC", "420"))  # give up on Gemini after this many seconds from the start
+FREE_GAP = int(os.environ.get("FREE_GAP", "46"))  # seconds between pictures on the free route (limit is 1 per 45 s)
 USE_GEMINI_IMAGES = os.environ.get("USE_GEMINI_IMAGES", "false").lower() == "true"  # needs paid quota
 IMAGE_MODELS = [m.strip() for m in os.environ.get("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image").split(",")]
+MODE = os.environ.get("MODE", "video").lower()  # "video" = the picture-and-voice video, "flow_prompts" = write prompts for Google Flow
+FLOW_SHOTS = int(os.environ.get("FLOW_SHOTS", "4"))  # 4 clips of 8 s = about 32 s (about 40 free credits)
+FLOW_DIR = pathlib.Path("flow_prompts")
 PLATFORMS = [p.strip().lower() for p in os.environ.get("PLATFORMS", "facebook").split(",") if p.strip()]
 YOUTUBE_PRIVACY = os.environ.get("YOUTUBE_PRIVACY", "private")  # private, unlisted or public
 VIDEOS_DIR = pathlib.Path("videos")  # every finished video is also saved here (synced to your laptop)
@@ -85,35 +89,17 @@ CONTENT_RULES = (
 OUT = pathlib.Path("output")
 OUT.mkdir(exist_ok=True)
 HISTORY = pathlib.Path("history.json")
+T0 = time.time()
+
+
+def tick(label):
+    """Print the time since the run started, so the log shows where the time goes."""
+    s = int(time.time() - T0)
+    print(f"[{s // 60}m{s % 60:02d}s] {label}", flush=True)
 
 
 def load_history():
-    if not HISTORY.exists():
-        return []
-    try:
-        data = json.loads(HISTORY.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
-
-
-def extract_json_object(raw_text):
-    cleaned = re.sub(r"```(?:json)?|```", "", raw_text, flags=re.IGNORECASE).strip()
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end != -1 and end > start:
-            parsed = json.loads(cleaned[start:end + 1])
-        else:
-            raise
-    if isinstance(parsed, list):
-        for item in parsed:
-            if isinstance(item, dict):
-                return item
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+    return json.loads(HISTORY.read_text()) if HISTORY.exists() else []
 
 
 def gemini_json(prompt):
@@ -121,7 +107,9 @@ def gemini_json(prompt):
     r = None
     done = False
     for model in MODELS:
-        for attempt in range(1, 4):
+        for attempt in range(1, 3):
+            if time.time() - T0 > GEMINI_BUDGET:
+                raise RuntimeError("Gemini has been too slow or overloaded for too long. Run again later.")
             try:
                 r = requests.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -130,13 +118,13 @@ def gemini_json(prompt):
                         "contents": [{"parts": [{"text": prompt}]}],
                         "generationConfig": {"responseMimeType": "application/json"},
                     },
-                    timeout=60,
+                    timeout=45,
                 )
             except requests.RequestException as e:
                 # timeout or network problem: wait, then retry
                 print(f"Model {model} attempt {attempt}: network error: {str(e)[:200]}")
                 r = None
-                time.sleep(15 * attempt)
+                time.sleep(8 * attempt)
                 continue
             if r.status_code == 200:
                 print("Using model:", model)
@@ -145,13 +133,14 @@ def gemini_json(prompt):
             print(f"Model {model} attempt {attempt} failed: {r.status_code} {r.text[:300]}")
             if r.status_code not in (429, 500, 503):
                 break  # model not available for you: try the next one
-            time.sleep(15 * attempt)  # temporary overload: wait longer each time
+            time.sleep(8 * attempt)  # temporary overload: wait a little longer each time
         if done:
             break
     if not done:
         raise RuntimeError("All Gemini models failed or are overloaded right now. Run again later.")
     text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-    return extract_json_object(text)
+    text = re.sub(r"```json|```", "", text).strip()
+    return json.loads(text)
 
 
 def story_is_clean(story):
@@ -192,7 +181,7 @@ def make_story(history):
     )
     for attempt in range(1, 4):
         story = gemini_json(prompt)
-        if not isinstance(story, dict) or not isinstance(story.get("scenes"), list) or not story.get("scenes"):
+        if not story.get("scenes"):
             print("Story has no scenes, trying again")
             continue
         clean, reason = story_is_clean(story)
@@ -214,23 +203,46 @@ def ext_for(mime):
     return ".jpg"
 
 
-def fetch_image(url, params, headers, stem, attempts, pause, label):
+KEY_DEAD = False       # becomes True if the Pollinations key has no balance
+LAST_FREE_TS = 0.0     # when the last free-route request finished
+
+
+def wait_for_free_slot():
+    """The free route allows 1 picture per 45 s, so wait only as long as needed."""
+    gap = time.time() - LAST_FREE_TS
+    if gap < FREE_GAP:
+        time.sleep(FREE_GAP - gap)
+
+
+def fetch_image(url, params, headers, stem, attempts, pause, label, free=False):
     """Download one picture. Returns the saved path, or None if every attempt failed."""
+    global KEY_DEAD, LAST_FREE_TS
     for attempt in range(1, attempts + 1):
         wait = 20
+        if free:
+            wait_for_free_slot()
         try:
             r = requests.get(url, params=params, headers=headers, timeout=180)
+            if free:
+                LAST_FREE_TS = time.time()
             ctype = r.headers.get("content-type", "")
             if r.status_code == 200 and ctype.startswith("image"):
                 path = pathlib.Path(str(stem) + ext_for(ctype))
                 path.write_bytes(r.content)
+                print(f"{label}: picture ready")
                 time.sleep(pause)
                 return path
             print(f"{label} attempt {attempt} failed: {r.status_code} {r.text[:300]}")
+            if "INSUFFICIENT_BALANCE" in r.text:
+                KEY_DEAD = True
+                print("Your Pollinations balance is empty. Complete a Quest or top up at enter.pollinations.ai. "
+                      "Using the slow free route for the rest of this run.")
+                return None  # retrying cannot help
             if r.status_code in (401, 403):
+                KEY_DEAD = True
                 return None  # the key is wrong: retrying will not help
             m = re.search(r"[Rr]etry after (\d+)s", r.text)
-            wait = int(m.group(1)) + 5 if m else 20 * min(attempt, 3)
+            wait = int(m.group(1)) + 3 if m else 15 * min(attempt, 3)
         except requests.RequestException as e:
             print(f"{label} attempt {attempt} error: {str(e)[:150]}")
         time.sleep(wait)
@@ -240,22 +252,21 @@ def fetch_image(url, params, headers, stem, attempts, pause, label):
 def pollinations_image(full, stem, seed):
     global POLLINATIONS_DEAD
     prompt = quote(full)
-    # 1) With a key: the new gen.pollinations.ai service (the old "Classic" address ignores keys)
-    if POLLINATIONS_KEY:
+    # 1) With a key that still has balance: the new gen.pollinations.ai service
+    if POLLINATIONS_KEY and not KEY_DEAD:
         path = fetch_image(
             f"https://gen.pollinations.ai/image/{prompt}",
             {"width": 1080, "height": 1920, "seed": seed, "model": "flux"},
             {"Authorization": f"Bearer {POLLINATIONS_KEY}"},
-            stem, attempts=3, pause=6, label="Pollinations (key)",
+            stem, attempts=2, pause=6, label="Pollinations (key)",
         )
         if path:
             return path
-        print("The key route failed, trying the free route (slow, 1 picture per 45 s).")
-    # 2) Free route: slow, limited to 1 picture per 45 s per IP address
+    # 2) Free route: slow, limited to 1 picture per 45 s per network
     path = fetch_image(
         f"https://image.pollinations.ai/prompt/{prompt}",
         {"width": 1080, "height": 1920, "seed": seed, "nologo": "true"},
-        {}, stem, attempts=6, pause=IMAGE_PAUSE, label="Pollinations (free)",
+        {}, stem, attempts=5, pause=0, label="Pollinations (free)", free=True,
     )
     if path is None:
         POLLINATIONS_DEAD = True  # skip it for the remaining scenes
@@ -575,11 +586,88 @@ def send_telegram(video, caption):
         print("Telegram: failed (network problem)")
 
 
+FLOW_STYLE = ("Vertical 9:16, 3D animated movie style. Ali (first ingredient) is the funny, energetic one. "
+              "Zain (second ingredient) is quiet and deadpan. Same outfits as the ingredients. "
+              "No subtitles, no on-screen text, no logos, no music.")
+
+
+def make_flow_pack(history):
+    """Ask Gemini for one clean funny story as a few prompts for Google Flow (one prompt = one 8 s clip)."""
+    personalities = "; ".join(f"{n} is {d}" for n, d in PERSONALITIES.items())
+    prompt = (
+        f"Write one short, funny, original story for {FLOW_SHOTS} AI video clips of 8 seconds each. "
+        "The whole story happens in ONE place that you name in every shot. "
+        f"Characters (use only these names): Ali and Zain. Personalities: {personalities}. "
+        f"{CONTENT_RULES} "
+        "Each shot is ONE prompt for an AI video model. Describe the action in English in 1-2 sentences, "
+        'and include what is said like this: Ali says excitedly: "..." (the spoken words in Roman Urdu, '
+        "at most 14 words per shot). Zain speaks only after Ali talks to him, with short calm replies. "
+        "Shot 1 sets up the problem and the last shot has the funny ending. "
+        f"Do NOT repeat these earlier titles: {history[-30:]}. "
+        'Reply ONLY with JSON: {"title": "...", "shots": [{"prompt": "..."}]}'
+    )
+    for attempt in range(1, 4):
+        pack = gemini_json(prompt)
+        shots = [s for s in pack.get("shots", []) if isinstance(s, dict) and s.get("prompt")]
+        if not shots:
+            print("No shots in the answer, trying again")
+            continue
+        pack["shots"] = shots
+        clean, reason = story_is_clean(pack)
+        if clean:
+            return pack
+        print(f"Story rejected by the content check (attempt {attempt}): {reason}")
+    raise RuntimeError("No clean story after 3 tries. Nothing was written.")
+
+
+def send_telegram_text(text):
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat = os.environ.get("TELEGRAM_CHAT_ID")
+    if not (token and chat):
+        return
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                          data={"chat_id": chat, "text": text[:4000]}, timeout=60)
+        print("Telegram:", "sent" if r.status_code == 200 else f"failed {r.status_code}")
+    except requests.RequestException:
+        print("Telegram: failed (network problem)")
+
+
+def run_flow_mode(history):
+    pack = make_flow_pack(history)
+    title = pack.get("title", "Untitled")
+    shots = pack["shots"][:FLOW_SHOTS]
+    lines = [
+        f"TITLE: {title}",
+        "",
+        "HOW TO USE (Google Flow): Video > Ingredients > add the Ali and Zain images > 9:16 > Veo 3.1 Lite > 8 s > 1 output.",
+        "Paste the shots one by one, in order. Each shot makes one 8-second clip. Do not press retry too often: it uses credits.",
+        "",
+        f"CAPTION:\n{title}\n\nAI-generated cartoon.\n#cartoon #funny #comedy #AI",
+        "",
+    ]
+    for i, shot in enumerate(shots, start=1):
+        lines += [f"--- SHOT {i} (8 s) ---", f"{FLOW_STYLE} {shot['prompt']}", ""]
+    text = "\n".join(lines)
+    FLOW_DIR.mkdir(exist_ok=True)
+    path = FLOW_DIR / f"{time.strftime('%Y-%m-%d_%H%M', time.gmtime())}.txt"
+    path.write_text(text, encoding="utf-8")
+    print(text)
+    print("Saved:", path)
+    send_telegram_text(text)
+    history.append(title)
+    HISTORY.write_text(json.dumps(history, ensure_ascii=False, indent=2))
+
+
 def main():
     history = load_history()
+    if MODE == "flow_prompts":
+        run_flow_mode(history)
+        return
     story = make_story(history)
-    title = story.get("title") or "Funny Cartoon Short"
+    title = story["title"]
     print("Story:", title)
+    tick("story ready")
     print("Pollinations key is set:", "yes" if POLLINATIONS_KEY else "no")
 
     seed = random.randint(1, 10**6)
@@ -602,10 +690,12 @@ def main():
         make_scene_video(img, voice, vid)
         scene_files.append(vid)
         print(f"Scene {i} done (speaker: {normalize_speaker(scene.get('speaker'))})")
+        tick(f"scene {i} done")
 
     joined = OUT / "joined.mp4"
     final = OUT / "final.mp4"
     join_scenes(scene_files, joined)
+    tick("scenes joined")
     if END_SFX:
         try:
             with_fx = OUT / "with_fx.mp4"
@@ -621,6 +711,7 @@ def main():
 
     description = title + "\n\nAI-generated cartoon.\n#cartoon #funny #comedy #AI"
     save_copy(final, title, description)
+    tick("video saved")
     send_telegram(final, title)
     if DRY_RUN:
         print("DRY_RUN is on: video saved, nothing was posted.")
@@ -630,7 +721,7 @@ def main():
         publish_all(final, title, description)
 
     history.append(title)
-    HISTORY.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+    HISTORY.write_text(json.dumps(history, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
